@@ -36,7 +36,27 @@ SENSITIVE_NAMES = frozenset({
     ".htpasswd", "shadow", "sudoers",
     ".bash_history", ".zsh_history", ".psql_history", ".python_history",
     "secrets.json", "secrets.yaml", "secrets.yml",
+    # Archivos cuyo único propósito es guardar credenciales de herramientas comunes:
+    # git, PyPI, Claude Code (Linux), gcloud, rclone, Vault, s3cmd/boto, Docker
+    # viejo, Terraform y Cargo.
+    ".git-credentials", ".pypirc", ".credentials.json",
+    "application_default_credentials.json", "rclone.conf", ".vault-token",
+    ".s3cfg", ".boto", ".dockercfg", "credentials.tfrc.json", "credentials.toml",
 })
+
+# Archivos que mezclan configuración y tokens (`_authToken=...`): se bloquean solo
+# cuando están directo en la carpeta personal. El `.npmrc` de un proyecto suele
+# traer solo el registry y un agente puede necesitar leerlo; ahí el contenido
+# pasa por redact_secrets, que enmascara los tokens.
+SENSITIVE_HOME_ONLY_NAMES = frozenset({".npmrc", ".yarnrc", ".yarnrc.yml"})
+
+# Secuencias contiguas de carpetas que guardan credenciales. Es una secuencia y no
+# un nombre suelto a propósito: una carpeta `gh` o `gcloud` dentro de un proyecto
+# no debe bloquearse, solo `.config/gh` y `.config/gcloud`.
+SENSITIVE_PATH_SEQUENCES = (
+    (".config", "gh"),       # hosts.yml: token de la CLI de GitHub
+    (".config", "gcloud"),   # credenciales y tokens de acceso de gcloud
+)
 
 # Sufijos de material criptográfico / credenciales.
 SENSITIVE_SUFFIXES = frozenset({
@@ -51,6 +71,21 @@ class PathNotAllowed(PermissionError):
     """La ruta pedida está fuera de scope o es material sensible."""
 
 
+def _has_sequence(parts: tuple[str, ...], seq: tuple[str, ...]) -> bool:
+    """¿`seq` aparece como tramo contiguo dentro de `parts`?"""
+    n = len(seq)
+    return any(parts[i:i + n] == seq for i in range(len(parts) - n + 1))
+
+
+def _directly_in_home(path: Path) -> bool:
+    """¿El archivo está directo en la carpeta personal (con y sin symlinks resueltos)?"""
+    try:
+        home = Path.home()
+        return path.parent in (home, home.resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
 def is_sensitive(path: Path) -> bool:
     """True si la ruta es credencial/material sensible conocido. Barato: solo strings."""
     name = path.name.casefold()
@@ -58,8 +93,13 @@ def is_sensitive(path: Path) -> bool:
         return True
     if path.suffix.casefold() in SENSITIVE_SUFFIXES:
         return True
-    lowered = {part.casefold() for part in path.parts}
-    return bool(lowered & SENSITIVE_DIR_PARTS)
+    # Solo toca el disco para los pocos nombres que lo necesitan.
+    if name in SENSITIVE_HOME_ONLY_NAMES and _directly_in_home(path):
+        return True
+    parts = tuple(part.casefold() for part in path.parts)
+    if set(parts) & SENSITIVE_DIR_PARTS:
+        return True
+    return any(_has_sequence(parts, seq) for seq in SENSITIVE_PATH_SEQUENCES)
 
 
 def _within(target: Path, root: Path) -> bool:
@@ -124,6 +164,8 @@ _SECRET_PATTERNS = (
     ("openai_key", re.compile(r"\bsk-(?!ant-)[A-Za-z0-9]{20,}\b")),
     ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9\-]{20,}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b")),
+    ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("pypi_token", re.compile(r"\bpypi-[A-Za-z0-9_\-]{40,}\b")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
     ("private_key_block", re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
@@ -149,6 +191,21 @@ _ASSIGNMENT = re.compile(
     """,
     re.VERBOSE,
 )
+
+# Credenciales de un `.npmrc`: `//registry.npmjs.org/:_authToken=VALOR`, `_auth=` y
+# `_password=`. En ese formato el valor va SIN comillas (por eso `_ASSIGNMENT`, que
+# las exige, no lo ve) y no siempre tiene forma de token de npm (los viejos son UUID).
+#
+# Es estricta a propósito, porque `_password = settings.DB_PASSWORD` es código normal
+# y enmascararlo rompería la fidelidad: sin espacios alrededor del `=` (así se escribe
+# un .npmrc; el código suele llevarlos), el valor es solo caracteres de token (sin
+# `.`, paréntesis ni comillas) y ocupa la línea entera. En el reemplazo se pide además
+# un dígito o una mayúscula, que un token real casi siempre tiene y un nombre de
+# variable (`get_pw_from_vault`) casi nunca. No toca `registry=` ni `always-auth=true`.
+_NPMRC_AUTH = re.compile(
+    r"(?m)^([ \t]*(?://[^\s=]+:)?_(?:authToken|auth|password))(=)([A-Za-z0-9+/=_\-]{8,})[ \t]*$"
+)
+_HAS_DIGIT_OR_UPPER = re.compile(r"[0-9A-Z]")
 
 # Valores de ejemplo/placeholder — no son secretos reales, no enmascarar
 # (si no, cualquier .env.example o doc con "api_key=your_key_here" se rompería).
@@ -204,4 +261,17 @@ def redact_secrets(text: str) -> tuple[str, int]:
         return f"{m.group(1)}{m.group(2)}{quote}{_mask(value)}{quote}"
 
     text = _ASSIGNMENT.sub(_sub_assignment, text)
+
+    def _sub_npmrc(m: re.Match) -> str:
+        nonlocal count
+        value = m.group(3)
+        # Ya enmascarado por un patrón de forma, valor de ejemplo, o algo que no parece
+        # un token (un nombre de variable en minúsculas: es código, no un secreto).
+        if (_REDACTED in value or value.casefold() in _PLACEHOLDER_VALUES
+                or not _HAS_DIGIT_OR_UPPER.search(value)):
+            return m.group(0)
+        count += 1
+        return f"{m.group(1)}{m.group(2)}{_mask(value)}"
+
+    text = _NPMRC_AUTH.sub(_sub_npmrc, text)
     return text, count
