@@ -1332,6 +1332,7 @@ def test_safety_does_not_block_legitimate_project_files(tmp_path, monkeypatch, r
     """Falsos positivos rompen el producto: un agente tiene que poder leer el código."""
     from router.safety import check_path
     monkeypatch.setenv("HOME", str(tmp_path / "otra-carpeta-personal"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "otra-carpeta-personal"))  # Windows
     f = tmp_path / rel
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text("x", encoding="utf-8")
@@ -1345,6 +1346,7 @@ def test_safety_blocks_npmrc_only_in_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / "proj").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() en Windows lee esta, no HOME
     (home / ".npmrc").write_text("//registry.npmjs.org/:_authToken=x", encoding="utf-8")
     (home / "proj" / ".npmrc").write_text("registry=https://registry.npmjs.org/", encoding="utf-8")
 
@@ -1361,11 +1363,14 @@ def test_safety_blocks_credentials_through_symlink_and_dotdot(tmp_path):
     from router.safety import check_path, PathNotAllowed
     (tmp_path / ".git-credentials").write_text("x", encoding="utf-8")
     (tmp_path / "proj").mkdir()
-    (tmp_path / "proj" / "inocente.txt").symlink_to(tmp_path / ".git-credentials")
-    with pytest.raises(PathNotAllowed):
-        check_path(tmp_path / "proj" / "inocente.txt")
     with pytest.raises(PathNotAllowed):
         check_path(tmp_path / "proj" / ".." / ".git-credentials")
+    try:
+        (tmp_path / "proj" / "inocente.txt").symlink_to(tmp_path / ".git-credentials")
+    except (OSError, NotImplementedError):
+        pytest.skip("este sistema no permite crear symlinks sin permisos extra")
+    with pytest.raises(PathNotAllowed):
+        check_path(tmp_path / "proj" / "inocente.txt")
 
 
 @pytest.mark.parametrize("src,leak", [
@@ -1424,6 +1429,7 @@ def test_smart_read_masks_npmrc_of_a_project(server_module, tmp_path, monkeypatc
     """End-to-end: un `.npmrc` de proyecto se puede leer, pero el token no llega
     ni a la respuesta ni al ledger."""
     monkeypatch.setenv("HOME", str(tmp_path / "otra-carpeta-personal"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "otra-carpeta-personal"))  # Windows
     led = FileLedger(str(tmp_path / "npmrc.db"))
     monkeypatch.setattr(server_module, "ledger", led)
     f = tmp_path / "proj" / ".npmrc"
