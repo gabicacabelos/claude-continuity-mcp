@@ -1291,6 +1291,171 @@ def test_redact_secrets_no_double_count_across_overlapping_patterns():
     assert n == 1, "no debe contarse dos veces por la misma credencial"
 
 
+# ─── seguridad: archivos de credenciales de herramientas comunes ──────────────
+# Un reporte automático señaló que smart_read lee "cualquier archivo". Es por
+# diseño (allowed_roots viene vacío), pero la deny-list debe cubrir al menos los
+# archivos cuyo único propósito es guardar credenciales.
+
+@pytest.mark.parametrize("rel", [
+    ".claude/.credentials.json",                                  # Claude Code (Linux)
+    ".git-credentials",
+    ".pypirc",
+    ".config/gh/hosts.yml",                                       # token de la CLI de GitHub
+    ".config/gcloud/application_default_credentials.json",
+    ".config/gcloud/legacy_credentials/x@y.com/adc.json",
+    ".config/rclone/rclone.conf",
+    ".vault-token",
+    ".s3cfg",
+    ".boto",
+    ".dockercfg",
+])
+def test_safety_blocks_tool_credential_files(tmp_path, rel):
+    from router.safety import check_path, is_sensitive, PathNotAllowed
+    f = tmp_path / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("x", encoding="utf-8")
+    assert is_sensitive(f)
+    with pytest.raises(PathNotAllowed):
+        check_path(f)
+
+
+@pytest.mark.parametrize("rel", [
+    "src/config.py",
+    "docs/credentials-guide.md",        # el nombre exacto es lo que bloquea, no la palabra suelta
+    "gh/hosts.yml",                     # `gh` sin `.config` delante: carpeta de un proyecto
+    "tools/gcloud/deploy.sh",           # idem para `gcloud`
+    ".config/app/settings.json",        # `.config` solo no basta
+    "proj/.npmrc",                      # .npmrc de proyecto: ver test de abajo
+    "README.md",
+])
+def test_safety_does_not_block_legitimate_project_files(tmp_path, monkeypatch, rel):
+    """Falsos positivos rompen el producto: un agente tiene que poder leer el código."""
+    from router.safety import check_path
+    monkeypatch.setenv("HOME", str(tmp_path / "otra-carpeta-personal"))
+    f = tmp_path / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("x", encoding="utf-8")
+    assert check_path(f).name == f.name
+
+
+def test_safety_blocks_npmrc_only_in_home(tmp_path, monkeypatch):
+    """El `.npmrc` de la carpeta personal guarda `_authToken`; el de un proyecto
+    suele traer solo el registry. Ese se puede leer: su contenido se enmascara."""
+    from router.safety import check_path, is_sensitive, PathNotAllowed
+    home = tmp_path / "home"
+    (home / "proj").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".npmrc").write_text("//registry.npmjs.org/:_authToken=x", encoding="utf-8")
+    (home / "proj" / ".npmrc").write_text("registry=https://registry.npmjs.org/", encoding="utf-8")
+
+    assert is_sensitive(home / ".npmrc")
+    with pytest.raises(PathNotAllowed):
+        check_path(home / ".npmrc")
+    assert not is_sensitive(home / "proj" / ".npmrc")
+    assert check_path(home / "proj" / ".npmrc").name == ".npmrc"
+
+
+def test_safety_blocks_credentials_through_symlink_and_dotdot(tmp_path):
+    """Lo que dice el reporte automático: un nombre inocente o un `..` no deben
+    permitir llegar a una credencial. check_path resuelve antes de validar."""
+    from router.safety import check_path, PathNotAllowed
+    (tmp_path / ".git-credentials").write_text("x", encoding="utf-8")
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "inocente.txt").symlink_to(tmp_path / ".git-credentials")
+    with pytest.raises(PathNotAllowed):
+        check_path(tmp_path / "proj" / "inocente.txt")
+    with pytest.raises(PathNotAllowed):
+        check_path(tmp_path / "proj" / ".." / ".git-credentials")
+
+
+@pytest.mark.parametrize("src,leak", [
+    ("//registry.npmjs.org/:_authToken=npm_" + "a" * 36, "npm_" + "a" * 36),
+    # npm viejo (UUID). Se arma por partes a propósito: escrito de corrido, el escáner
+    # de secretos de GitHub lo toma por un token real y bloquea el push.
+    ("//registry.npmjs.org/:_authToken=" + "-".join(["3f2a9c1e", "4b7d", "4e8a", "9c5d", "1a2b3c4d5e6f"]),
+     "-".join(["3f2a9c1e", "4b7d", "4e8a", "9c5d", "1a2b3c4d5e6f"])),
+    ("_auth=dXNlcjpwYXNzd29yZDEyMzQ1Ng==", "dXNlcjpwYXNzd29yZDEyMzQ1Ng=="),
+    ("//npm.pkg.github.com/:_authToken=abcdef0123456789abcd", "abcdef0123456789abcd"),
+    ("[pypi]\nusername = __token__\npassword = pypi-AgEIcHlwaS5vcmc" + "c" * 40, "AgEIcHlwaS5vcmc" + "c" * 40),
+])
+def test_redact_secrets_masks_npm_and_pypi_credentials(src, leak):
+    out, n = redact_secrets(src)
+    assert n >= 1
+    assert leak not in out
+    assert "█REDACTED█" in out
+
+
+@pytest.mark.parametrize("safe", [
+    "registry=https://registry.npmjs.org/",
+    "always-auth=true",
+    "//registry.npmjs.org/:_authToken=${NPM_TOKEN}",      # referencia a variable de entorno
+    "_authToken=${NPM_TOKEN}",
+    "//registry.npmjs.org/:_authToken=changeme",          # placeholder
+    "// _authToken is read from the environment",         # comentario de código
+    "npm_config_cache=/tmp/npm",
+    "const s = 'pypi-is-the-index'",                      # `pypi-` corto, no es un token
+    # Código normal con nombres parecidos: enmascararlo rompería la fidelidad.
+    "_password = settings.DB_PASSWORD",
+    "_auth = requests_auth_obj",
+    "    _authToken = session_token_value",
+    "_password=get_pw_from_vault",
+    "self._auth = make_auth_header",
+    "_auth = make_auth()",
+])
+def test_redact_secrets_leaves_npmrc_and_pypi_lookalikes_alone(safe):
+    out, n = redact_secrets(safe)
+    assert n == 0 and out == safe
+
+
+def test_redact_secrets_npmrc_keeps_line_numbers_and_neighbours():
+    """Chunking y diffs dependen de contar líneas: una línea enmascarada sigue siendo una línea."""
+    src = ("registry=https://registry.npmjs.org/\n"
+           "//registry.npmjs.org/:_authToken=npm_" + "z" * 36 + "\n"
+           "always-auth=true\n")
+    out, n = redact_secrets(src)
+    assert n == 1
+    assert out.count("\n") == src.count("\n")
+    assert out.splitlines()[0] == "registry=https://registry.npmjs.org/"
+    assert out.splitlines()[2] == "always-auth=true"
+    assert ("z" * 36) not in out
+
+
+def test_smart_read_masks_npmrc_of_a_project(server_module, tmp_path, monkeypatch):
+    """End-to-end: un `.npmrc` de proyecto se puede leer, pero el token no llega
+    ni a la respuesta ni al ledger."""
+    monkeypatch.setenv("HOME", str(tmp_path / "otra-carpeta-personal"))
+    led = FileLedger(str(tmp_path / "npmrc.db"))
+    monkeypatch.setattr(server_module, "ledger", led)
+    f = tmp_path / "proj" / ".npmrc"
+    f.parent.mkdir()
+    token = "npm_" + "q" * 36
+    f.write_text(f"registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken={token}\n",
+                 encoding="utf-8")
+
+    r = _smart_read(server_module, file_path=str(f))
+    assert r["status"] == "full"
+    assert r.get("secrets_redacted") == 1
+    assert token not in r["content"]
+    stored = led.get(str(f.resolve()))
+    assert token not in (stored["snapshot"] or "")
+    led.close()
+
+
+def test_smart_read_refuses_gh_cli_token_file(server_module, tmp_path, monkeypatch):
+    """End-to-end: la ruta que el reporte decía que se podía leer ya no se lee."""
+    led = FileLedger(str(tmp_path / "gh.db"))
+    monkeypatch.setattr(server_module, "ledger", led)
+    f = tmp_path / ".config" / "gh" / "hosts.yml"
+    f.parent.mkdir(parents=True)
+    f.write_text("github.com:\n  oauth_token: gho_" + "d" * 36 + "\n", encoding="utf-8")
+
+    r = _smart_read(server_module, file_path=str(f))
+    assert r["status"] == "error"
+    assert "sensible" in r["reason"].lower() or "bloqueado" in r["reason"].lower()
+    assert "gho_" not in json.dumps(r)
+    led.close()
+
+
 def test_smart_read_redacts_secret_in_normal_source_file(server_module, tmp_path, monkeypatch):
     """End-to-end: un secreto pegado en un .py normal no llega intacto ni a la
     respuesta ni al ledger, aunque el archivo pase el filtro de path."""
